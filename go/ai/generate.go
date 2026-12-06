@@ -1281,9 +1281,6 @@ func recordToolShortCircuit(ctx context.Context, name string, input any, resp *M
 		Metadata:        map[string]string{},
 		TelemetryLabels: tracing.TelemetryLabelsFromContext(ctx),
 	}
-	if flowName := core.FlowNameFromContext(ctx); flowName != "" {
-		spanMeta.Metadata["flow:name"] = flowName
-	}
 	return tracing.RunInNewSpan(ctx, spanMeta, input,
 		func(context.Context, any) (*MultipartToolResponse, error) { return resp, err })
 }

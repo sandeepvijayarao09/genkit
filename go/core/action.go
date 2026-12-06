@@ -291,8 +291,16 @@ func (a *Action[In, Out, Stream]) runWithTelemetry(ctx context.Context, input In
 
 // spanMetadata builds the trace span metadata for one run of this action.
 // spanInit, when non-nil, is recorded as the span's genkit:init attribute.
+//
+// The enclosing flow is deliberately not recorded as a genkit:metadata:flow:name
+// attribute. The name reads as "the flow this span belongs to", but the context
+// carries the flow that encloses the action, which for a nested flow's own span
+// is its parent, not itself. Consumers that want the flow read it from
+// genkit:path, whose outermost segment is the flow in every case; that is how
+// the JS runtime has reported it since flows became actions, and how the Google
+// Cloud exporter derives a feature name when the attribute is absent.
 func (a *Action[In, Out, Stream]) spanMetadata(ctx context.Context, spanInit any) *tracing.SpanMetadata {
-	sm := &tracing.SpanMetadata{
+	return &tracing.SpanMetadata{
 		Name:            a.desc.Name,
 		Type:            "action",
 		Subtype:         string(a.desc.Type), // The actual action type becomes the subtype.
@@ -300,10 +308,6 @@ func (a *Action[In, Out, Stream]) spanMetadata(ctx context.Context, spanInit any
 		Metadata:        make(map[string]string),
 		TelemetryLabels: tracing.TelemetryLabelsFromContext(ctx),
 	}
-	if flowName := FlowNameFromContext(ctx); flowName != "" {
-		sm.Metadata["flow:name"] = flowName
-	}
-	return sm
 }
 
 // recordActionMetrics writes the success/failure metric for one action run.

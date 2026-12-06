@@ -22,6 +22,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/firebase/genkit/go/core/api"
 	"github.com/firebase/genkit/go/core/tracing"
 	"github.com/firebase/genkit/go/internal/registry"
 	"github.com/firebase/genkit/go/internal/tracingtest"
@@ -320,5 +321,49 @@ func TestRunWithContextOutsideFlow(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "flow.RunWithContext") {
 		t.Errorf("error %q should name the function that was called", err)
+	}
+}
+
+// TestSpansDoNotCarryEnclosingFlowName pins the fix for #5098: an action span
+// must not report the enclosing flow as genkit:metadata:flow:name. The
+// attribute reads as "the flow this span belongs to", but it was filled from
+// the context, which holds the flow the action runs *under* - so a nested
+// flow's own span claimed its parent's name, while the flow at the top of the
+// trace, the one span the name would have been true of, carried nothing. The
+// flow stays recoverable from genkit:path, which this test also pins.
+func TestSpansDoNotCarryEnclosingFlowName(t *testing.T) {
+	r := registry.New()
+	c := tracingtest.Capture(t)
+
+	step := defineAction(r, "step", api.ActionTypeCustom, nil, nil,
+		func(ctx context.Context, _ any) (int, error) { return 1, nil })
+	inner := defineFlow(r, "inner", func(ctx context.Context, _ any) (int, error) {
+		return step.Run(ctx, nil, nil)
+	})
+	outer := defineFlow(r, "outer", func(ctx context.Context, _ any) (int, error) {
+		return inner.Run(ctx, nil)
+	})
+	if _, err := outer.Run(context.Background(), nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// The outermost path segment is the flow in every case, including the
+	// action's, which is what a consumer reads instead of the attribute.
+	wantPaths := map[string]string{
+		"outer": "/{outer,t:flow}",
+		"inner": "/{outer,t:flow}/{inner,t:flow}",
+		"step":  "/{outer,t:flow}/{inner,t:flow}/{step,t:action,s:custom}",
+	}
+	for name, wantPath := range wantPaths {
+		span := c.First(name)
+		if span == nil {
+			t.Fatalf("span %q was not recorded", name)
+		}
+		if got, ok := tracingtest.Attr(span, "genkit:metadata:flow:name"); ok {
+			t.Errorf("span %q has genkit:metadata:flow:name = %q, want the attribute absent", name, got)
+		}
+		if got, _ := tracingtest.Attr(span, "genkit:path"); got != wantPath {
+			t.Errorf("span %q genkit:path = %q, want %q", name, got, wantPath)
+		}
 	}
 }

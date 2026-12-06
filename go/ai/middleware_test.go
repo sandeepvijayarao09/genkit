@@ -27,6 +27,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/firebase/genkit/go/core"
 	"github.com/firebase/genkit/go/core/api"
 	"github.com/firebase/genkit/go/core/logger"
 	"github.com/firebase/genkit/go/core/status"
@@ -971,6 +972,48 @@ func TestWrapToolPassThroughEmitsSingleToolSpan(t *testing.T) {
 			assertSpanAttr(t, toolSpans[0], "genkit:type", "action")
 			assertSpanAttr(t, toolSpans[0], "genkit:metadata:subtype", string(api.ActionTypeToolV2))
 		})
+	}
+}
+
+// TestWrapToolShortCircuitSpanOmitsFlowName pins the short-circuit span's half
+// of the fix for #5098. The span exists to be indistinguishable from the one
+// core/action.go emits for a tool that ran, so when core stopped recording the
+// enclosing flow as genkit:metadata:flow:name the mirror had to stop too -
+// otherwise a short-circuited call is the only tool span in a flow carrying it.
+func TestWrapToolShortCircuitSpanOmitsFlowName(t *testing.T) {
+	r := newTestRegistry(t)
+	defineFakeModel(t, r, fakeModelConfig{
+		name:    "test/toolModel",
+		handler: toolCallingModelHandler("myTool", map[string]any{"value": "x"}, "done"),
+	})
+	var toolCalls int32
+	tool := defineCountingTool(t, r, "myTool", &toolCalls)
+	spans := tracingtest.Capture(t)
+
+	shortCircuit := MiddlewareFunc(func(ctx context.Context) (*Hooks, error) {
+		return &Hooks{WrapTool: func(ctx context.Context, p *ToolParams, next ToolNext) (*MultipartToolResponse, error) {
+			return &MultipartToolResponse{Output: "from cache"}, nil
+		}}, nil
+	})
+
+	// A flow context is what used to put the attribute on the span.
+	_, err := Generate(core.WithFlowContext(testCtx, "myFlow"), r,
+		WithModelName("test/toolModel"),
+		WithPrompt("use it"),
+		WithTools(tool),
+		WithUse(shortCircuit),
+	)
+	assertNoError(t, err)
+	if got := atomic.LoadInt32(&toolCalls); got != 0 {
+		t.Errorf("tool ran %d times, want 0 (hook short-circuited)", got)
+	}
+
+	toolSpans := spans.ByName(tool.Name())
+	if len(toolSpans) != 1 {
+		t.Fatalf("got %d spans named %q, want exactly 1", len(toolSpans), tool.Name())
+	}
+	if got, ok := tracingtest.Attr(toolSpans[0], "genkit:metadata:flow:name"); ok {
+		t.Errorf("short-circuit span has genkit:metadata:flow:name = %q, want the attribute absent", got)
 	}
 }
 
