@@ -16,9 +16,14 @@ package alloydb
 
 import (
 	"context"
+	"errors"
+	"os"
+	"strings"
 	"testing"
 
+	"cloud.google.com/go/alloydbconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"golang.org/x/oauth2"
 )
 
 func TestApplyEngineOptionsConfig(t *testing.T) {
@@ -160,5 +165,88 @@ func TestGetUser(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// unreachablePoolURL points at a port nothing listens on. pgxpool.New does not
+// connect, so a pool built from it exists and is open, and every query on it
+// fails. That is what the two tests below need: a caller's pool whose state
+// they can read after the engine has been through its connect path.
+const unreachablePoolURL = "postgres://u:p@127.0.0.1:1/db"
+
+// closedPoolMessage is what pgxpool reports for an operation on a pool that is
+// already closed: puddle.ErrClosedPool, which pgxpool returns unwrapped. Match
+// on the text rather than the sentinel, which would promote an indirect
+// dependency to a direct one for one assertion.
+const closedPoolMessage = "closed pool"
+
+// TestNewPostgresEngineLeavesCallerPoolAfterFailedPing covers the release step
+// in NewPostgresEngine: the constructor closes what it built when the ping
+// fails, and a pool the caller gave it is not its to close.
+func TestNewPostgresEngineLeavesCallerPoolAfterFailedPing(t *testing.T) {
+	ctx := context.Background()
+	pool, err := pgxpool.New(ctx, unreachablePoolURL)
+	if err != nil {
+		t.Fatalf("pgxpool.New: %v", err)
+	}
+	defer pool.Close()
+
+	if _, err := NewPostgresEngine(ctx, WithPool(pool), WithDatabase("db")); err == nil {
+		t.Fatal("NewPostgresEngine succeeded against an unreachable database, want an error")
+	}
+	if err := pool.Ping(ctx); err != nil && strings.Contains(err.Error(), closedPoolMessage) {
+		t.Errorf("the failed constructor closed the pool its caller gave it: %v", err)
+	}
+}
+
+// TestCloseLeavesCallerPool covers the same ownership rule on the Close path,
+// for an engine that was built successfully. It needs an AlloyDB-compatible
+// PostgreSQL server: set GENKIT_TEST_ALLOYDB_URL to a connection URL for a
+// database the test may use.
+func TestCloseLeavesCallerPool(t *testing.T) {
+	url := os.Getenv("GENKIT_TEST_ALLOYDB_URL")
+	if url == "" {
+		t.Skip("Skipping: GENKIT_TEST_ALLOYDB_URL not set")
+	}
+	ctx := context.Background()
+	pool, err := pgxpool.New(ctx, url)
+	if err != nil {
+		t.Fatalf("pgxpool.New: %v", err)
+	}
+	defer pool.Close()
+
+	engine, err := NewPostgresEngine(ctx, WithPool(pool), WithDatabase("db"))
+	if err != nil {
+		t.Fatalf("NewPostgresEngine: %v", err)
+	}
+	engine.Close()
+	if err := pool.Ping(ctx); err != nil {
+		t.Errorf("the engine closed the pool its caller gave it: %v", err)
+	}
+}
+
+// TestCloseClosesDialer covers the dialer half of Close. A dialer the engine
+// does not close keeps its background certificate refresh running for the life
+// of the process, so an engine per request leaks goroutines.
+//
+// The dialer is built with a static token source so the test neither reads
+// application default credentials nor reaches the network: Dial answers a
+// closed dialer before it parses the instance URI, and rejects this URI before
+// it dials when the dialer is open, so the two outcomes are distinguishable
+// offline.
+func TestCloseClosesDialer(t *testing.T) {
+	ctx := context.Background()
+	d, err := alloydbconn.NewDialer(ctx,
+		alloydbconn.WithTokenSource(oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "test"})))
+	if err != nil {
+		t.Fatalf("alloydbconn.NewDialer: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	engine := &PostgresEngine{dialer: d}
+	engine.Close()
+
+	if _, err := d.Dial(ctx, "not-an-instance-uri"); !errors.Is(err, alloydbconn.ErrDialerClosed) {
+		t.Errorf("Dial after engine.Close() = %v, want %v", err, alloydbconn.ErrDialerClosed)
 	}
 }

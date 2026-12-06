@@ -37,19 +37,27 @@ const (
 	PRIVATE IpType = "PRIVATE"
 )
 
-// PostgresEngine postgres engine
+// PostgresEngine holds the connection pool the plugin's features share.
 type PostgresEngine struct {
 	Pool *pgxpool.Pool
+
+	// dialer is the AlloyDB dialer behind a pool the engine built. Nil for
+	// a pool the caller supplied.
+	dialer *alloydbconn.Dialer
+	// ownsPool reports whether the engine built Pool, and so closes it.
+	ownsPool bool
 }
 
-// NewPostgresEngine creates a new Postgres Engine.
+// NewPostgresEngine creates a new Postgres Engine. It either uses the pool
+// given with [WithPool] or dials the AlloyDB instance given with
+// [WithAlloyDBInstance], and pings the database before returning.
 func NewPostgresEngine(ctx context.Context, opts ...Option) (*PostgresEngine, error) {
-	pgEngine := new(PostgresEngine)
 	cfg, err := applyEngineOptions(opts)
 	if err != nil {
 		return nil, err
 	}
-	if cfg.connPool == nil {
+	engine := &PostgresEngine{Pool: cfg.connPool}
+	if engine.Pool == nil {
 		user, usingIAMAuth, err := getUser(ctx, cfg)
 		if err != nil {
 			// If no user can be determined, return an error.
@@ -58,18 +66,19 @@ func NewPostgresEngine(ctx context.Context, opts ...Option) (*PostgresEngine, er
 		if usingIAMAuth {
 			cfg.user = user
 		}
-		cfg.connPool, err = createPool(ctx, cfg, usingIAMAuth)
+		engine.Pool, engine.dialer, err = createPool(ctx, cfg, usingIAMAuth)
 		if err != nil {
 			return nil, err
 		}
+		engine.ownsPool = true
 	}
 
-	if err := cfg.connPool.Ping(ctx); err != nil {
+	if err := engine.Pool.Ping(ctx); err != nil {
+		// Release what this call built; a caller's pool stays open.
+		engine.Close()
 		return nil, fmt.Errorf("failed to connect with database %v", err)
 	}
-
-	pgEngine.Pool = cfg.connPool
-	return pgEngine, nil
+	return engine, nil
 }
 
 func (pgEngine *PostgresEngine) GetClient() *pgxpool.Pool {
@@ -142,20 +151,20 @@ func getServiceAccountEmail(ctx context.Context) (string, error) {
 	return userInfo.Email, nil
 }
 
-// createPool creates a connection pool to the PostgreSQL database.
-func createPool(ctx context.Context, cfg engineConfig, usingIAMAuth bool) (*pgxpool.Pool, error) {
+// createPool creates a connection pool to the PostgreSQL database, dialed
+// through the AlloyDB connector, and returns the dialer behind it.
+func createPool(ctx context.Context, cfg engineConfig, usingIAMAuth bool) (*pgxpool.Pool, *alloydbconn.Dialer, error) {
 	config, err := pgengine.PoolConfig(cfg.user, cfg.password, cfg.database, usingIAMAuth)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	dialeropts := []alloydbconn.Option{alloydbconn.WithUserAgent(cfg.userAgents)}
 	if usingIAMAuth {
 		dialeropts = append(dialeropts, alloydbconn.WithIAMAuthN())
 	}
-	// TODO(#6811): keep the dialer and close it when the engine closes.
 	d, err := alloydbconn.NewDialer(ctx, dialeropts...)
 	if err != nil {
-		return nil, fmt.Errorf("failed to initialize connection: %w", err)
+		return nil, nil, fmt.Errorf("failed to initialize connection: %w", err)
 	}
 	instanceURI := fmt.Sprintf("projects/%s/locations/%s/clusters/%s/instances/%s", cfg.projectID, cfg.region, cfg.cluster, cfg.instance)
 	config.ConnConfig.DialFunc = func(ctx context.Context, _ string, _ string) (net.Conn, error) {
@@ -166,15 +175,21 @@ func createPool(ctx context.Context, cfg engineConfig, usingIAMAuth bool) (*pgxp
 	}
 	pool, err := pgxpool.NewWithConfig(ctx, config)
 	if err != nil {
-		return nil, fmt.Errorf("unable to create connection pool: %w", err)
+		d.Close()
+		return nil, nil, fmt.Errorf("unable to create connection pool: %w", err)
 	}
-	return pool, nil
+	return pool, d, nil
 }
 
-// Close closes the pool connection.
+// Close releases what the engine created: the pool [NewPostgresEngine] built
+// and the AlloyDB dialer behind it. A pool given with [WithPool], or set on
+// Pool directly, belongs to the caller, who closes it.
 func (pgEngine *PostgresEngine) Close() {
-	if pgEngine.Pool != nil {
+	if pgEngine.ownsPool && pgEngine.Pool != nil {
 		pgEngine.Pool.Close()
+	}
+	if pgEngine.dialer != nil {
+		pgEngine.dialer.Close()
 	}
 }
 
