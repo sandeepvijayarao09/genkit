@@ -26,8 +26,10 @@ import (
 	"testing/fstest"
 
 	"github.com/firebase/genkit/go/core/api"
+	"github.com/firebase/genkit/go/core/tracing"
 	"github.com/firebase/genkit/go/internal/base"
 	"github.com/firebase/genkit/go/internal/registry"
+	"github.com/firebase/genkit/go/internal/tracingtest"
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 )
@@ -4041,5 +4043,60 @@ hello
 
 	if diff := cmp.Diff(map[string]any{"foo": "bar"}, use[1].Config); diff != "" {
 		t.Errorf("Middleware[1] config mismatch (-want +got):\n%s", diff)
+	}
+}
+
+// TestPromptExecuteSpanTree pins the trace shape of a prompt execution (#4063):
+// one span named after the prompt, with "render" and "generate" beneath it.
+// Before, the render and the generation were two unrelated root spans, so a
+// trace never showed that they were halves of the same prompt run.
+func TestPromptExecuteSpanTree(t *testing.T) {
+	r := newTestRegistry(t)
+	defineFakeModel(t, r, fakeModelConfig{name: "test/m"})
+	p := DefinePrompt(r, "myPrompt", WithPrompt("hello {{name}}"), WithModelName("test/m"))
+
+	spans := tracingtest.Capture(t)
+	if _, err := p.Execute(testCtx, WithInput(map[string]any{"name": "x"})); err != nil {
+		t.Fatal(err)
+	}
+
+	// The prompt span is the one named after the prompt with no parent; the
+	// prompt's own render action emits a second span under that name.
+	var promptSpan *tracing.SpanData
+	for _, s := range spans.Spans() {
+		if s.DisplayName == "myPrompt" && s.ParentSpanID == "" {
+			promptSpan = s
+		}
+	}
+	if promptSpan == nil {
+		t.Fatal("no root span named after the prompt")
+	}
+	assertSpanAttr(t, promptSpan, "genkit:type", "dotprompt")
+	assertSpanAttr(t, promptSpan, "genkit:input", `{"name":"x"}`)
+
+	render, generate := spans.First("render"), spans.First("generate")
+	if render == nil || generate == nil {
+		var names []string
+		for _, s := range spans.Spans() {
+			names = append(names, s.DisplayName)
+		}
+		t.Fatalf("want a render and a generate span, got spans %v", names)
+	}
+	for _, child := range []*tracing.SpanData{render, generate} {
+		if child.ParentSpanID != promptSpan.SpanID {
+			t.Errorf("span %q parent = %s, want the prompt span %s",
+				child.DisplayName, child.ParentSpanID, promptSpan.SpanID)
+		}
+	}
+	assertSpanAttr(t, render, "genkit:type", "promptTemplate")
+	assertSpanAttr(t, render, "genkit:metadata:promptName", "myPrompt")
+	assertSpanAttr(t, render, "genkit:input", `{"name":"x"}`)
+
+	// The issue's acceptance criterion: what the template rendered is exactly
+	// what the generation was then called with.
+	renderOut, _ := tracingtest.Attr(render, "genkit:output")
+	generateIn, _ := tracingtest.Attr(generate, "genkit:input")
+	if renderOut == "" || renderOut != generateIn {
+		t.Errorf("render output and generate input differ:\n render out = %s\n generate in = %s", renderOut, generateIn)
 	}
 }

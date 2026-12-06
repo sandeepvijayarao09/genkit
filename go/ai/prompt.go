@@ -38,6 +38,7 @@ import (
 	"github.com/firebase/genkit/go/core/api"
 	"github.com/firebase/genkit/go/core/logger"
 	"github.com/firebase/genkit/go/core/status"
+	"github.com/firebase/genkit/go/core/tracing"
 	"github.com/firebase/genkit/go/internal/base"
 )
 
@@ -221,6 +222,22 @@ func (p *prompt) Execute(ctx context.Context, opts ...PromptExecuteOption) (*Mod
 	for _, opt := range opts {
 		opt.applyPromptExecute(execOpts)
 	}
+
+	// One span for the execution, named after the prompt, so the render and
+	// the generation read as two halves of running it rather than as two
+	// unrelated roots. Its input is the prompt input and its output the
+	// response; the "render" and "generate" spans nest beneath it because both
+	// run on this span's context. Mirrors the JS runtime, down to the
+	// genkit:type values ("dotprompt" here, "promptTemplate" on the render).
+	return tracing.RunInNewSpan(ctx,
+		&tracing.SpanMetadata{Name: p.Name(), Type: "dotprompt"}, execOpts.Input,
+		func(ctx context.Context, _ any) (*ModelResponse, error) {
+			return p.execute(ctx, execOpts)
+		})
+}
+
+// execute runs the prompt inside the span Execute opened.
+func (p *prompt) execute(ctx context.Context, execOpts *promptExecutionOptions) (*ModelResponse, error) {
 	// Messages passed at execution time reach Render through a context scoped
 	// to that call, so the prompt decides where they land. Generation below
 	// runs on the original ctx: otherwise they would ride along into every
@@ -242,7 +259,18 @@ func (p *prompt) Execute(ctx context.Context, opts ...PromptExecuteOption) (*Mod
 	// Render() should populate all data from the prompt. Prompt fields should
 	// *not* be referenced in this function as it may have been loaded from
 	// the registry and is missing the options passed in at definition.
-	actionOpts, err := p.Render(renderCtx, execOpts.Input)
+	//
+	// The span records what the template turned the prompt input into, so its
+	// output is the request the generate span below is then called with.
+	actionOpts, err := tracing.RunInNewSpan(renderCtx,
+		&tracing.SpanMetadata{
+			Name:     "render",
+			Type:     "promptTemplate",
+			Metadata: map[string]string{"promptName": p.Name()},
+		}, execOpts.Input,
+		func(ctx context.Context, _ any) (*GenerateActionOptions, error) {
+			return p.Render(ctx, execOpts.Input)
+		})
 	if err != nil {
 		return nil, err
 	}
